@@ -1,3 +1,4 @@
+import './loaders/nodeCompat';
 import 'reflect-metadata';
 import OpenService from './services/open';
 import { Container } from 'typedi';

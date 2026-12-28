@@ -1,3 +1,4 @@
+import './loaders/nodeCompat';
 import express from 'express';
 import Logger from './loaders/logger';
 import config from './config';

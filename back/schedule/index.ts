@@ -1,3 +1,4 @@
+import '../loaders/nodeCompat';
 import { Server, ServerCredentials } from '@grpc/grpc-js';
 import { CronService } from '../protos/cron';
 import { addCron } from './addCron';
