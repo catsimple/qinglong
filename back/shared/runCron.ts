@@ -13,16 +13,47 @@ export function runCron(
   options: IRunCronOptions = {},
 ): Promise<number | void> {
   const runTask = (): Promise<any> => {
-    return new Promise(async (resolve: any) => {
+    return new Promise((resolve: any) => {
+      let settled = false;
+      const finish = (payload: any) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        resolve(payload);
+      };
+      let queuedRemoved = false;
+      const cleanupQueued = () => {
+        if (!options.manual && !queuedRemoved) {
+          queuedRemoved = true;
+          taskLimit.removeQueuedCron(cron.id);
+        }
+      };
+
       Logger.info(
         `[schedule][start run cron] params ${JSON.stringify({
           ...cron,
           command: cmd,
         })}`,
       );
-      const cp = spawn(cmd, { shell: '/bin/bash' });
+      let cp: ReturnType<typeof spawn>;
+      try {
+        cp = spawn(cmd, { shell: '/bin/bash' });
+      } catch (err) {
+        Logger.error(
+          '[schedule][run cron spawn error] command: %s, error: %j',
+          cmd,
+          err,
+        );
+        cleanupQueued();
+        finish({ ...cron, command: cmd, code: null, error: String(err) });
+        return;
+      }
 
-      cp.stderr.on('data', (data) => {
+      // 消费 stdout，避免子进程输出较多时因 pipe 缓冲写满而阻塞
+      cp.stdout?.resume();
+
+      cp.stderr?.on('data', (data) => {
         Logger.info(
           '[schedule][run cron stderr] command: %s, stderr: %j',
           cmd,
@@ -35,12 +66,12 @@ export function runCron(
           cmd,
           err,
         );
+        cleanupQueued();
+        finish({ ...cron, command: cmd, pid: cp.pid, code: null, error: err.message });
       });
 
-      cp.on('exit', async (code) => {
-        if (!options.manual) {
-          taskLimit.removeQueuedCron(cron.id);
-        }
+      cp.on('exit', (code) => {
+        cleanupQueued();
         Logger.info(
           '[schedule][run cron finished] params: %s, exitCode: %j',
           JSON.stringify({
@@ -49,7 +80,7 @@ export function runCron(
           }),
           code,
         );
-        resolve({ ...cron, command: cmd, pid: cp.pid, code });
+        finish({ ...cron, command: cmd, pid: cp.pid, code });
       });
     });
   };

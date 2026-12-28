@@ -15,13 +15,15 @@ async function getToken() {
     Container.set('logger', LoggerInstance);
     const openService = Container.get(OpenService);
     const appToken = await openService.generateSystemToken();
-    console.log(appToken.value);
     await writeFile({
       value: appToken.value,
       expiration: appToken.expiration,
     });
+    console.log(appToken.value);
+    process.exit(0);
   } catch (error) {
     console.log(error);
+    process.exit(1);
   }
 }
 

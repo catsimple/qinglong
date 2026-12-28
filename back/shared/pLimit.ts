@@ -49,7 +49,9 @@ class TaskLimit {
   private notificationService: NotificationService = new NotificationService();
 
   constructor() {
-    this.setCustomLimit();
+    this.setCustomLimit().catch((error) => {
+      Logger.error(`[schedule][加载任务并发配置失败] %j`, error);
+    });
     this.handleEvents();
   }
 
@@ -79,6 +81,31 @@ class TaskLimit {
     });
     this.cronLimit.on('idle', () => {
       Logger.info(`[schedule][任务队列] 空闲中...`);
+    });
+
+    this.manualCronoLimit.on('add', () => {
+      Logger.info(
+        `[schedule][手动任务加入队列] 运行中任务数: ${this.manualCronoLimit.pending}, 等待中任务数: ${this.manualCronoLimit.size}`,
+      );
+    });
+    this.manualCronoLimit.on('active', () => {
+      Logger.info(
+        `[schedule][开始处理手动任务] 运行中任务数: ${this.manualCronoLimit.pending}, 等待中任务数: ${this.manualCronoLimit.size}`,
+      );
+    });
+    this.manualCronoLimit.on('completed', (param) => {
+      Logger.info(`[schedule][手动任务处理成功] 参数 ${JSON.stringify(param)}`);
+    });
+    this.manualCronoLimit.on('error', (error) => {
+      Logger.error(`[schedule][手动任务处理错误] 参数 ${JSON.stringify(error)}`);
+    });
+    this.manualCronoLimit.on('next', () => {
+      Logger.info(
+        `[schedule][手动任务处理结束] 运行中任务数: ${this.manualCronoLimit.pending}, 等待中任务数: ${this.manualCronoLimit.size}`,
+      );
+    });
+    this.manualCronoLimit.on('idle', () => {
+      Logger.info(`[schedule][手动任务队列] 空闲中...`);
     });
   }
 

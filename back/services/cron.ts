@@ -161,12 +161,18 @@ export default class CronService {
     if (last_running_time > 0) {
       options.last_running_time = last_running_time;
     }
+    const buildUpdatePayload = () => {
+      const payload: Record<string, any> = {
+        ...pickBy(options, (v) => v === 0 || !!v),
+      };
+      if (status === CrontabStatus.idle && !payload.pid) {
+        payload.pid = null;
+      }
+      return payload;
+    };
 
     if (status !== CrontabStatus.idle || !log_path) {
-      await CrontabModel.update(
-        { ...pickBy(options, (v) => v === 0 || !!v) },
-        { where: { id: ids } },
-      );
+      await CrontabModel.update(buildUpdatePayload(), { where: { id: ids } });
       return;
     }
 
@@ -192,10 +198,9 @@ export default class CronService {
     });
 
     if (normalIds.length) {
-      await CrontabModel.update(
-        { ...pickBy(options, (v) => v === 0 || !!v) },
-        { where: { id: normalIds } },
-      );
+      await CrontabModel.update(buildUpdatePayload(), {
+        where: { id: normalIds },
+      });
     }
 
     if (staleLogIds.length) {
@@ -545,13 +550,21 @@ export default class CronService {
       return;
     }
     await CrontabModel.update(
-      { status: CrontabStatus.queued, pid: undefined, log_path: '' },
+      { status: CrontabStatus.queued, pid: null as any, log_path: '' },
       { where: { id: ids } },
     );
 
     const docs = (await CrontabModel.findAll({
       where: { id: ids },
-      attributes: ['id', 'name', 'schedule', 'command', 'extra_schedules'],
+      attributes: [
+        'id',
+        'name',
+        'schedule',
+        'command',
+        'extra_schedules',
+        'task_before',
+        'task_after',
+      ],
       raw: true,
     })) as unknown as Crontab[];
     const localIds = docs
@@ -599,115 +612,173 @@ export default class CronService {
     }
 
     await CrontabModel.update(
-      { status: CrontabStatus.idle, pid: undefined },
+      { status: CrontabStatus.idle, pid: null as any },
       { where: { id: ids } },
     );
   }
 
   private async runSingle(cronId: number): Promise<number | void> {
     return taskLimit.manualRunWithCronLimit(() => {
-      return new Promise(async (resolve: any) => {
-        const cron = await this.getDb({ id: cronId });
-        const params = {
-          name: cron.name,
-          command: cron.command,
-          schedule: cron.schedule,
-          extraSchedules: cron.extra_schedules,
+      return new Promise((resolve: any) => {
+        let settled = false;
+        let logStream: WriteStream | null = null;
+        let logPath = '';
+        const finish = (payload: any) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          resolve(payload);
         };
-        if (cron.status !== CrontabStatus.queued) {
-          resolve(params);
-          return;
-        }
-
-        this.logger.info(
-          `[panel][start manual cron] params: ${JSON.stringify(params)}`,
-        );
-
-        const { command, log_path } = cron;
-        const id = cron.id;
-        if (typeof id !== 'number') {
-          resolve(params);
-          return;
-        }
-        const uniqPath = await getUniqPath(command, `${id}`);
-        const logTime = dayjs().format('YYYY-MM-DD-HH-mm-ss-SSS');
-        const logDirPath = path.resolve(config.logPath, `${uniqPath}`);
-        if (log_path?.split('/')?.every((x) => x !== uniqPath)) {
-          await fs.mkdir(logDirPath, { recursive: true });
-        }
-        const logPath = `${uniqPath}/${logTime}.log`;
-        const absolutePath = path.resolve(config.logPath, `${logPath}`);
-        const logStream = createWriteStream(absolutePath, {
-          flags: 'a',
-          encoding: 'utf8',
-        });
-        this.activeLogOffsets.set(logPath, 0);
-        const cp = spawn(
-          `real_log_path=${logPath} no_delay=true ${this.makeCommand(
-            cron,
-            true,
-          )}`,
-          { shell: '/bin/bash' },
-        );
-
-        await CrontabModel.update(
-          { status: CrontabStatus.running, pid: cp.pid, log_path: logPath },
-          { where: { id } },
-        );
-
-        let logOffset = 0;
-        const pushLog = (message: string) => {
-          const startOffset = logOffset;
-          const nextOffset = startOffset + Buffer.byteLength(message, 'utf8');
-          logOffset = nextOffset;
-          this.activeLogOffsets.set(logPath, nextOffset);
-          this.writeStreamLog(logStream, message);
-          this.sockService.sendMessage({
-            type: 'cronLog',
-            message,
-            references: [id],
-            log_path: logPath,
-            offset: startOffset,
-            nextOffset,
-          });
+        const cleanupLog = async () => {
+          if (logStream) {
+            await this.closeStream(logStream).catch(() => undefined);
+            logStream = null;
+          }
+          if (logPath) {
+            this.activeLogOffsets.delete(logPath);
+          }
+        };
+        const resetStatus = async () => {
+          try {
+            await CrontabModel.update(
+              { status: CrontabStatus.idle, pid: null as any },
+              { where: { id: cronId } },
+            );
+          } catch (error) {
+            this.logger.error(
+              '[panel][manual cron reset status failed] id:%s error:%j',
+              cronId,
+              error,
+            );
+          }
         };
 
-        cp.stdout.on('data', async (data) => {
-          pushLog(data.toString());
-        });
-        cp.stderr.on('data', async (data) => {
-          this.logger.info(
-            '[panel][manual cron stderr] command:%s, stderr:%j',
-            command,
-            data.toString(),
-          );
-          pushLog(data.toString());
-        });
-        cp.on('error', async (err) => {
-          this.logger.error(
-            '[panel][manual cron spawn error] command:%s, error:%j',
-            command,
-            err,
-          );
-          pushLog(JSON.stringify(err));
-          await this.closeStream(logStream);
-          this.activeLogOffsets.delete(logPath);
-        });
+        (async () => {
+          try {
+            const cron = await this.getDb({ id: cronId });
+            const params = {
+              name: cron.name,
+              command: cron.command,
+              schedule: cron.schedule,
+              extraSchedules: cron.extra_schedules,
+            };
+            if (cron.status !== CrontabStatus.queued) {
+              finish(params);
+              return;
+            }
 
-        cp.on('exit', async (code) => {
-          await this.closeStream(logStream);
-          this.keepLogOffsetInShortCache(logPath, logOffset);
-          this.logger.info(
-            '[panel][manual cron finished] params:%s, exitCode:%j',
-            JSON.stringify(params),
-            code,
-          );
-          await CrontabModel.update(
-            { status: CrontabStatus.idle, pid: undefined },
-            { where: { id } },
-          );
-          resolve({ ...params, pid: cp.pid, code });
-        });
+            this.logger.info(
+              `[panel][start manual cron] params: ${JSON.stringify(params)}`,
+            );
+
+            const { command, log_path } = cron;
+            const id = cron.id;
+            if (typeof id !== 'number') {
+              finish(params);
+              return;
+            }
+            const uniqPath = await getUniqPath(command, `${id}`);
+            const logTime = dayjs().format('YYYY-MM-DD-HH-mm-ss-SSS');
+            const logDirPath = path.resolve(config.logPath, `${uniqPath}`);
+            if (log_path?.split('/')?.every((x) => x !== uniqPath)) {
+              await fs.mkdir(logDirPath, { recursive: true });
+            }
+            logPath = `${uniqPath}/${logTime}.log`;
+            const absolutePath = path.resolve(config.logPath, `${logPath}`);
+            logStream = createWriteStream(absolutePath, {
+              flags: 'a',
+              encoding: 'utf8',
+            });
+            const stream = logStream;
+            stream.on('error', (err) => {
+              this.logger.error(
+                '[panel][manual cron log stream error] path:%s, error:%j',
+                logPath,
+                err,
+              );
+            });
+            this.activeLogOffsets.set(logPath, 0);
+            const cp = spawn(
+              `real_log_path=${logPath} no_delay=true ${this.makeCommand(
+                cron,
+                true,
+              )}`,
+              { shell: '/bin/bash' },
+            );
+
+            await CrontabModel.update(
+              {
+                status: CrontabStatus.running,
+                pid: cp.pid,
+                log_path: logPath,
+              },
+              { where: { id } },
+            );
+
+            let logOffset = 0;
+            const pushLog = (message: string) => {
+              const startOffset = logOffset;
+              const nextOffset =
+                startOffset + Buffer.byteLength(message, 'utf8');
+              logOffset = nextOffset;
+              this.activeLogOffsets.set(logPath, nextOffset);
+              this.writeStreamLog(stream, message);
+              this.sockService.sendMessage({
+                type: 'cronLog',
+                message,
+                references: [id],
+                log_path: logPath,
+                offset: startOffset,
+                nextOffset,
+              });
+            };
+
+            cp.stdout?.on('data', (data) => {
+              pushLog(data.toString());
+            });
+            cp.stderr?.on('data', (data) => {
+              this.logger.info(
+                '[panel][manual cron stderr] command:%s, stderr:%j',
+                command,
+                data.toString(),
+              );
+              pushLog(data.toString());
+            });
+            cp.on('error', async (err) => {
+              this.logger.error(
+                '[panel][manual cron spawn error] command:%s, error:%j',
+                command,
+                err,
+              );
+              pushLog(JSON.stringify(err));
+              await cleanupLog();
+              await resetStatus();
+              finish({ ...params, pid: cp.pid, error: err.message });
+            });
+
+            cp.on('exit', async (code) => {
+              await cleanupLog();
+              this.keepLogOffsetInShortCache(logPath, logOffset);
+              this.logger.info(
+                '[panel][manual cron finished] params:%s, exitCode:%j',
+                JSON.stringify(params),
+                code,
+              );
+              await resetStatus();
+              finish({ ...params, pid: cp.pid, code });
+            });
+          } catch (error) {
+            this.logger.error(
+              '[panel][manual cron failed] id:%s error:%j',
+              cronId,
+              error,
+            );
+            await cleanupLog();
+            await resetStatus();
+            finish({ id: cronId, error });
+          }
+        })();
       });
     });
   }

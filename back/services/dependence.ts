@@ -24,6 +24,8 @@ import {
 import dayjs from 'dayjs';
 import taskLimit from '../shared/pLimit';
 
+const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+
 @Service()
 export default class DependenceService {
   constructor(
@@ -267,8 +269,8 @@ export default class DependenceService {
           const depInfo = (
             await promiseExecSuccess(
               isNodeDependence
-                ? `${getCommandPrefix} | grep "${depName}" | head -1`
-                : `${getCommandPrefix} ${depName}`,
+                ? `${getCommandPrefix} | grep -F -e ${shellQuote(depName)} | head -1`
+                : `${getCommandPrefix} ${shellQuote(depName)}`,
             )
           )
             .replace(/\s{2,}/, ' ')
@@ -330,51 +332,77 @@ export default class DependenceService {
             references: depIds,
           });
           this.updateLog(depIds, JSON.stringify(err));
+          try {
+            const status = isInstall
+              ? DependenceStatus.installFailed
+              : DependenceStatus.removeFailed;
+            const docs = await DependenceModel.findAll({
+              where: { id: depIds },
+            });
+            const _docIds = docs
+              .filter((x) => x.status !== DependenceStatus.cancelled)
+              .map((x) => x.id!);
+            if (_docIds.length > 0) {
+              await DependenceModel.update(
+                { status },
+                { where: { id: _docIds } },
+              );
+            }
+          } catch (error) {
+            this.updateLog(depIds, JSON.stringify(error));
+          }
+          resolve(null);
         });
 
         cp.on('exit', async (code) => {
-          const endTime = dayjs();
-          const isSucceed = code === 0;
-          const resultText = isSucceed ? '成功' : '失败';
+          try {
+            const endTime = dayjs();
+            const isSucceed = code === 0;
+            const resultText = isSucceed ? '成功' : '失败';
 
-          const message = `\n依赖${actionText}${resultText}，结束时间 ${endTime.format(
-            'YYYY-MM-DD HH:mm:ss',
-          )}，耗时 ${endTime.diff(startTime, 'second')} 秒`;
-          this.sockService.sendMessage({
-            type: socketMessageType,
-            message,
-            references: depIds,
-          });
-          this.updateLog(depIds, message);
+            const message = `\n依赖${actionText}${resultText}，结束时间 ${endTime.format(
+              'YYYY-MM-DD HH:mm:ss',
+            )}，耗时 ${endTime.diff(startTime, 'second')} 秒`;
+            this.sockService.sendMessage({
+              type: socketMessageType,
+              message,
+              references: depIds,
+            });
+            this.updateLog(depIds, message);
 
-          let status: number;
-          if (isSucceed) {
-            status = isInstall
-              ? DependenceStatus.installed
-              : DependenceStatus.removed;
-          } else {
-            status = isInstall
-              ? DependenceStatus.installFailed
-              : DependenceStatus.removeFailed;
+            let status: number;
+            if (isSucceed) {
+              status = isInstall
+                ? DependenceStatus.installed
+                : DependenceStatus.removed;
+            } else {
+              status = isInstall
+                ? DependenceStatus.installFailed
+                : DependenceStatus.removeFailed;
+            }
+            const docs = await DependenceModel.findAll({
+              where: { id: depIds },
+            });
+            const _docIds = docs
+              .filter((x) => x.status !== DependenceStatus.cancelled)
+              .map((x) => x.id!);
+
+            if (_docIds.length > 0) {
+              await DependenceModel.update(
+                { status },
+                { where: { id: _docIds } },
+              );
+            }
+
+            // 如果删除依赖成功或者强制删除
+            if ((isSucceed || force) && !isInstall) {
+              this.removeDb(depIds);
+            }
+          } catch (error) {
+            this.updateLog(depIds, JSON.stringify(error));
+          } finally {
+            resolve(null);
           }
-          const docs = await DependenceModel.findAll({ where: { id: depIds } });
-          const _docIds = docs
-            .filter((x) => x.status !== DependenceStatus.cancelled)
-            .map((x) => x.id!);
-
-          if (_docIds.length > 0) {
-            await DependenceModel.update(
-              { status },
-              { where: { id: _docIds } },
-            );
-          }
-
-          // 如果删除依赖成功或者强制删除
-          if ((isSucceed || force) && !isInstall) {
-            this.removeDb(depIds);
-          }
-
-          resolve(null);
         });
       });
     });

@@ -13,8 +13,69 @@ import { serveEnv } from '../config/serverEnv';
 import Logger from './logger';
 import { IKeyvStore, shareStore } from '../shared/store';
 import { isInitializedAuthInfo } from '../shared/auth';
+import { AppModel } from '../data/open';
+
+const OPEN_AUTH_REFRESH_COOLDOWN_MS = 1000;
 
 export default ({ app }: { app: Application }) => {
+  let lastOpenAppsRefreshAt = 0;
+  let openAppsRefreshInFlight: Promise<void> | null = null;
+
+  const findAuthorizedOpenApp = (
+    apps: IKeyvStore['apps'] | undefined,
+    headerToken: string,
+    requestPath: string,
+  ) => {
+    if (!headerToken || !apps?.length) {
+      return undefined;
+    }
+    const doc = apps.find((x) =>
+      x.tokens?.find((y) => y.value === headerToken),
+    );
+    if (!doc?.tokens?.length) {
+      return undefined;
+    }
+    const currentToken = doc.tokens.find((x) => x.value === headerToken);
+    const keyMatch = requestPath.match(/\/open\/([a-z]+)\/*/);
+    const key = keyMatch && keyMatch[1];
+    if (
+      key &&
+      doc.scopes?.includes(key as any) &&
+      currentToken &&
+      currentToken.expiration >= Math.round(Date.now() / 1000)
+    ) {
+      return doc;
+    }
+    return undefined;
+  };
+
+  const refreshOpenApps = async () => {
+    if (openAppsRefreshInFlight) {
+      return openAppsRefreshInFlight;
+    }
+    if (Date.now() - lastOpenAppsRefreshAt < OPEN_AUTH_REFRESH_COOLDOWN_MS) {
+      return;
+    }
+    const refreshPromise = (async () => {
+      try {
+        const docs = await AppModel.findAll();
+        const freshApps = docs.map((x) =>
+          x.get({ plain: true }),
+        ) as IKeyvStore['apps'];
+        if (freshApps.length) {
+          await shareStore.updateApps(freshApps);
+        }
+        lastOpenAppsRefreshAt = Date.now();
+      } catch (error) {
+        Logger.error('[open auth] refresh apps failed: %o', error);
+      }
+    })().finally(() => {
+      openAppsRefreshInFlight = null;
+    });
+    openAppsRefreshInFlight = refreshPromise;
+    return refreshPromise;
+  };
+
   app.set('trust proxy', 'loopback');
   app.use(cors());
   app.get(`${config.api.prefix}/env.js`, serveEnv);
@@ -55,21 +116,16 @@ export default ({ app }: { app: Application }) => {
   app.use(async (req, res, next) => {
     const headerToken = getToken(req);
     if (req.path.startsWith('/open/')) {
-      const apps = await shareStore.getApps();
-      const doc = apps?.filter((x) =>
-        x.tokens?.find((y) => y.value === headerToken),
-      )?.[0];
-      if (doc && doc.tokens && doc.tokens.length > 0) {
-        const currentToken = doc.tokens.find((x) => x.value === headerToken);
-        const keyMatch = req.path.match(/\/open\/([a-z]+)\/*/);
-        const key = keyMatch && keyMatch[1];
-        if (
-          doc.scopes.includes(key as any) &&
-          currentToken &&
-          currentToken.expiration >= Math.round(Date.now() / 1000)
-        ) {
-          return next();
-        }
+      let apps = await shareStore.getApps();
+      if (findAuthorizedOpenApp(apps, headerToken, req.path)) {
+        return next();
+      }
+      // token may have been refreshed by the standalone token.js process;
+      // reload apps from DB instead of relying on the stale in-memory cache
+      await refreshOpenApps();
+      apps = await shareStore.getApps();
+      if (findAuthorizedOpenApp(apps, headerToken, req.path)) {
+        return next();
       }
     }
 
